@@ -1,0 +1,311 @@
+---
+title: "APM1205 Linear Models Summative Assessment 2"
+subtitle: "Real Estate Valuation in New Taipei City Using Multiple and Polynomial Linear Regression"
+author: "Jens Athens Gumawid"
+output:
+  html_document:
+    toc: true
+  pdf_document:
+    toc: true
+    number_sections: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = FALSE,
+  warning = FALSE,
+  message = FALSE,
+  fig.width = 7,
+  fig.height = 4.5,
+  fig.align = "center"
+)
+
+library(readxl)
+library(car)
+library(lmtest)
+library(sandwich)
+library(leaps)
+library(MASS)
+
+set.seed(1205)
+
+# Dataset
+Real_estate_data_set <- read_excel("Dataset/Real estate data set.xlsx")
+
+raw_df <- as.data.frame(Real_estate_data_set)
+
+names(raw_df) <- c(
+  "no", 
+  "x1_date", 
+  "x2_age", 
+  "x3_mrt_dist",
+  "x4_stores", 
+  "x5_lat", 
+  "x6_lon", 
+  "y_price"
+)
+
+df <- raw_df[, c("y_price", "x1_date", "x2_age", "x3_mrt_dist", "x4_stores", "x5_lat", "x6_lon")]
+
+# 50/50 split: Training (exploratory) vs. Validation (confirmatory)
+n_total <- nrow(df)
+train_idx <- sample(seq_len(n_total), size = floor(0.5 * n_total))
+train_df <- df[train_idx, ]
+val_df   <- df[-train_idx, ]
+```
+
+# Part 1: Research Problem, Dataset Exploration, and Preparation 
+
+## Research Problem
+
+Using the **UCI Real Estate valuation Dataset** (414 real estate transactions from New Taipei City, Taiwan), this study explores how the house age, distance to the nearest MRT station, nearby convenience stores, transaction date, and geographic location affect house prices per unit area in New Taipei City, Taiwan?
+
+## Response and Explanatory Variables 
+* **Response variable (`y_price`):** House price of unit area (`10,000 New Taiwan Dollar / Ping`, where $1\text{ Ping} \approx 3.3\text{ m}^2$)
+* **Explanatory variables:**
+  * `x1_date`: Transaction date in decimal year format (e.g., `2013.250` = March 2013), capturing market timing trends.
+  * `x2_age`: House age in years, capturing building age and depreciation/redevelopment effects.
+  * `x3_mrt_dist`: Distance to the nearest MRT station in meters, capturing public transit convenience.
+  * `x4_stores`: Number of convenience stores in the living circle on foot, capturing neighborhood walkability and local amenities.
+  * `x5_lat`: Latitude in degrees (North-South location).
+  * `x6_lon`: Longitude in degrees (East-West location).
+  
+## Descriptive Statistics
+```{r part1-eda}
+cat("Total observations:", n_total,
+    "| Training n:", nrow(train_df),
+    "| Validation n:", nrow(val_df), "\n")
+cat("Total missing values in dataset:", sum(is.na(df)), "\n\n")
+
+desc_tbl <- t(sapply(train_df, function(x) {
+  c(
+    Mean = mean(x),
+    SD = sd(x),
+    Median = median(x),
+    IQR = IQR(x),
+    Min = min(x),
+    Max = max(x)
+  )
+}))
+knitr::kable(round(desc_tbl, 3), caption = "Descriptive Statistics")
+```
+
+```{r part1-plots}
+par(mfrow = c(2, 4), mar = c(4, 4, 2, 1))
+for (nm in names(train_df)) {
+  hist(train_df[[nm]], main = nm, xlab = "", col = "pink", border = "white")
+}
+par(mfrow = c(1, 1))
+
+pairs(
+  train_df[, c("y_price", "x2_age", "x3_mrt_dist", "x4_stores", "x5_lat", "x6_lon")],
+  pch = 19,
+  cex = 0.6,
+  col = "darkgreen",
+  main = "Scatterplot Matrix"
+)
+```
+
+There are **0 missing values** in the dataset. Histograms and scatterplots show right-skewness in 'x3_mrt_dist' (distance to MRT) and high-priced transactions in 'y_price', wihc we examine more closely in the diagnostic sections. 
+
+# Part ll: Initial Linear Regression Model
+
+
+```{r part2-ols}
+fit_ols <- lm(
+  y_price ~ x1_date + x2_age + x3_mrt_dist + x4_stores + x5_lat + x6_lon,
+  data = train_df
+)
+s_ols <- summary(fit_ols)
+
+b <- coef(fit_ols)
+eq_text <- sprintf(
+  "hat(Y) = %.4f %+.4f(x1_date) %+.4f(x2_age) %+.6f(x3_mrt_dist) %+.4f(x4_stores) %+.4f(x5_lat) %+.4f(x6_lon)",
+  b[1], b[2], b[3], b[4], b[5], b[6], b[7]
+)
+cat("Estimated Regression Equation:\n", eq_text, "\n\n")
+
+knitr::kable(round(s_ols$coefficients, 4), caption = "Initial OLS Coefficient Table")
+
+f_val <- s_ols$fstatistic[1]
+df1   <- s_ols$fstatistic[2]
+df2   <- s_ols$fstatistic[3]
+p_val <- pf(f_val, df1, df2, lower.tail = FALSE)
+
+cat(sprintf(
+  "\nR-squared: %.4f | Adjusted R-squared: %.4f | Residual SE: %.4f | F(%d, %d) = %.2f (p = %.4g)\n",
+  s_ols$r.squared, s_ols$adj.r.squared, s_ols$sigma, df1, df2, f_val, p_val
+))
+```
+
+Each slope shows the expected change in `y_price` (in `10,000 NTD/Ping`) for a 1-unit increase in that predictor while holding all other predictors constant. While the overall $F$-test confirms that the predictors jointly explain variation in housing prices, a simple straight-line plane has limitations: it assumes constant linear slopes (ignoring potential curvature in distance or age) and does not yet adjust for unusual observations or non-constant error variance.
+
+# Part lll: Diagnostics l: Unusual and Influential Observations
+
+```{r part3-influence}
+n <- nrow(train_df)
+p <- length(coef(fit_ols))
+
+stud_res <- rstudent(fit_ols)
+lev_vals <- hatvalues(fit_ols)
+cook_d <- cooks.distance(fit_ols)
+dff_vals <- dffits(fit_ols)
+
+which(abs(stud_res) > 2.5)
+which(lev_vals > 2 * p / n)
+which(cook_d > 4 / n)
+
+# Find the top 5 influential observations
+top5 <- order(cook_d, decreasing = TRUE)[1:5]
+
+inf_tbl <- data.frame(
+  Row = top5,
+  Price = train_df$y_price[top5],
+  Stud_Res = stud_res[top5],
+  Leverage = lev_vals[top5],
+  Cooks_D = cook_d[top5],
+  DFFITS = dff_vals[top5]
+)
+
+inf_tbl[-1] <- round(inf_tbl[-1], 4)
+
+knitr::kable(inf_tbl, caption = "Top 5 Influential Observations")
+```
+
+```{r part3-plots}
+par(mfrow = c(1, 2), mar = c(4, 4, 3, 1))
+
+plot(stud_res, type = "h", 
+     main = "Externally Studentized Residuals",
+     xlab = "Training Observation", 
+     ylab = "Studentized Residual",
+     cex.main = 0.85,
+     cex.lab = 0.85,
+     cex.axis = 0.85)
+
+abline(h = c(-2, 0, 2), lty = c(2, 1, 2), 
+       col = c("red", "gray", "red"))
+
+plot(cook_d, type = "h", 
+     main = "Cook's Distance",
+     xlab = "Training Observation", 
+     ylab = "Cook's Distance",
+     cex.main = 0.85,
+     cex.lab = 0.85,
+     cex.axis = 0.85)
+
+abline(h = 4 / n, lty = 2, col = "red")
+
+par(mfrow = c(1, 1))
+
+influencePlot(fit_ols, main = "Initial OLS Model")
+```
+
+```{r part3-sensitivity}
+top1_row <- top5[1]
+
+fit_no_top1 <- lm(
+  y_price ~ x1_date + x2_age + x3_mrt_dist + x4_stores + x5_lat + x6_lon,
+  data = train_df[-top1_row, ]
+)
+
+sens_tbl <- data.frame(
+  With_Top1 = coef(fit_ols),
+  Without_Top1 = coef(fit_no_top1)
+)
+
+sens_tbl$Difference <- sens_tbl$Without_Top1 - sens_tbl$With_Top1
+
+knitr::kable(round(sens_tbl, 4),
+             caption = "Sensitivity Check: With vs. Without Highest Cook's D Point")
+
+cat("Adjusted R-squared with Top 1:",
+    round(summary(fit_ols)$adj.r.squared, 4), "\n")
+
+cat("Adjusted R-squared without Top 1:",
+    round(summary(fit_no_top1)$adj.r.squared, 4), "\n")
+```
+
+## Observations
+Studentized residuals highlight vertical outliers in price, hat-values flag unusual combinations of predictor values (high leverage), and Cook's distance / DFFITS / DFBETAS show how strongly a point shifts the fitted regression. Rather than automatically removing observations without cause, extreme points should only be dropped if there is a clear data error or substantive reason; otherwise, keeping them preserves real market variation. 
+
+# Part lV: Diagnostic ll: Non-Normality, Nonconstant Error Variance, and Nonlinearity
+
+```{r part4-diag-before}
+par(mfrow = c(2, 2), mar = c(4, 4, 2.5, 1))
+qqnorm(residuals(fit_ols), main = "Normal Q-Q Plot (Initial OLS)", pch = 19, cex = 0.6)
+qqline(residuals(fit_ols), col = "red", lwd = 2)
+
+plot(fitted(fit_ols), residuals(fit_ols), main = "Residuals vs. Fitted",
+     xlab = "Fitted Values", ylab = "Residuals", pch = 19, cex = 0.6)
+abline(h = 0, col = "red", lty = 2)
+
+plot(fitted(fit_ols), sqrt(abs(rstandard(fit_ols))), main = "Scale-Location Plot",
+     xlab = "Fitted Values", ylab = "sqrt(|Standardized Residuals|)", pch = 19, cex = 0.6)
+
+plot(train_df$x3_mrt_dist, residuals(fit_ols), main = "Residuals vs. MRT Distance",
+     xlab = "Distance to MRT (m)", ylab = "Residuals", pch = 19, cex = 0.6)
+abline(h = 0, col = "red", lty = 2)
+par(mfrow = c(1, 1))
+
+cat("Shapiro-Wilk Normality Test:\n")
+print(shapiro.test(residuals(fit_ols)))
+
+cat("\nBreusch-Pagan Heteroscedasticity Test:\n")
+print(bptest(fit_ols))
+
+crPlots(fit_ols, terms = ~ x2_age + x3_mrt_dist + x4_stores,
+        main = "Component-Plus-Residual Plots (Before Transformation)")
+```
+
+```{r part4-remedies}
+# Check the best Box-Cox lambda
+bc_res <- boxcox(fit_ols)
+
+best_lambda <- bc_res$x[which.max(bc_res$y)]
+cat("Best Box-Cox lambda:", round(best_lambda, 3), "\n")
+
+# Apply log transformation to MRT distance
+train_df$log_x3 <- log(train_df$x3_mrt_dist)
+val_df$log_x3 <- log(val_df$x3_mrt_dist)
+
+# Fit the new regression model
+fit_rem <- lm(
+  y_price ~ x1_date + x2_age + log_x3 + x4_stores + x5_lat + x6_lon,
+  data = train_df
+)
+
+# Breusch-Pagan test
+cat("\nBreusch-Pagan Test:\n")
+print(bptest(fit_rem))
+
+# HC3 robust standard errors
+hc3_results <- coeftest(
+  fit_rem,
+  vcov. = vcovHC(fit_rem, type = "HC3")
+)
+
+hc3_tbl <- data.frame(
+  Estimate = hc3_results[, 1],
+  `Robust SE` = hc3_results[, 2],
+  `t value` = hc3_results[, 3],
+  `Pr(>|t|)` = hc3_results[, 4],
+  row.names = rownames(hc3_results),
+  check.names = FALSE
+)
+
+knitr::kable(
+  round(hc3_tbl, 4),
+  caption = "Remedial Model with HC3 Robust Standard Errors"
+)
+
+# Compare adjusted R-squared
+cat("\nAdjusted R-squared Before:",
+    round(summary(fit_ols)$adj.r.squared, 4))
+
+cat("\nAdjusted R-squared After:",
+    round(summary(fit_rem)$adj.r.squared, 4), "\n")
+```
+
+## Before-and-After Diagnostic Summary
+The initial Q-Q plot and Breusch-Pagan test indicate departures from ideal normality and constant error variance, while the component-plus-residual plot for `x3_mrt_dist` shows a curved pattern. Transforming `x3_mrt_dist` to `log(x3_mrt_dist)` captures diminishing price sensitivity as distance from an MRT station increases, improves Adjusted $R^2$, and pairing the model with HC3 standard errors protects inference against heteroscedasticity.
